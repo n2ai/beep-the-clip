@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.censor_preset import CensorPreset
     from app.models.user import User
     from app.models.video import Video
 
@@ -37,4 +38,8 @@ class Workspace(Base):
     owner: Mapped["User"] = relationship("User", back_populates="workspaces")
     videos: Mapped[list["Video"]] = relationship(
         "Video", back_populates="workspace", cascade="all, delete-orphan"
+    )
+    # The database deletes presets with the workspace (ON DELETE CASCADE).
+    presets: Mapped[list["CensorPreset"]] = relationship(
+        "CensorPreset", back_populates="workspace", cascade="all, delete-orphan", passive_deletes=True
     )

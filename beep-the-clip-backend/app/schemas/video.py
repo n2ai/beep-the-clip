@@ -3,14 +3,11 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from app.core.words import MAX_WORDS
 
-# Allowed video MIME types
-ALLOWED_CONTENT_TYPES = {
-    "video/mp4",
-    "video/quicktime",
-    "video/x-msvideo",
-    "video/webm",
-}
+# Rekognition Video needs H.264 in MP4/MOV, and Transcribe does not accept MOV,
+# so MP4 is the only format that works for both.
+ALLOWED_CONTENT_TYPES = {"video/mp4"}
 
 # Max file size: 2 GB
 MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024
@@ -30,7 +27,15 @@ class UploadUrlResponse(BaseModel):
 
 
 class VideoConfirmRequest(BaseModel):
-    video_id: uuid.UUID
+    # Presets of the same workspace whose words are censored in this video.
+    preset_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)
+    # One-off words for this video only; not saved as a preset.
+    extra_words: list[str] = Field(default_factory=list, max_length=MAX_WORDS)
+
+
+class PlaybackUrlResponse(BaseModel):
+    url: str
+    expires_in: int
 
 
 class VideoResponse(BaseModel):

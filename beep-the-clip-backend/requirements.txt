@@ -9,3 +9,5 @@ python-jose[cryptography]==3.3.0
 httpx==0.28.0
 boto3==1.35.74
 python-multipart==0.0.19
+# Timezone data for zoneinfo (cleanup schedule) in the slim Linux image.
+tzdata==2026.6

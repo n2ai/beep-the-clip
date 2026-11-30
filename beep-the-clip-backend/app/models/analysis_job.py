@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, ForeignKey, String, Text, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -26,6 +26,10 @@ class AnalysisJob(Base):
     # queued → running → completed → failed
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # pipeline_error (Step Functions reported it), stuck_running or stuck_queued (daily cleanup)
+    failure_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Snapshot of the censor words at upload time; later preset edits do not change it.
+    censor_words: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

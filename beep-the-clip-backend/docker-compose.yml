@@ -29,5 +29,21 @@ services:
     volumes:
       - .:/app
 
+  # Daily cleanup at 23:59 America/Chicago (see app/jobs/cleanup.py).
+  # A Python scheduler loop instead of the cron daemon: cron in a container does not
+  # see the env_file variables and needs its own timezone setup.
+  cleanup:
+    build: .
+    container_name: beep-the-clip-cleanup
+    command: ["python", "-m", "app.jobs.cleanup"]
+    env_file:
+      - .env.docker
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
 volumes:
   postgres_data:
