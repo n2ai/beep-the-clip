@@ -30,6 +30,8 @@ class AnalysisJob(Base):
     failure_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Snapshot of the censor words at upload time; later preset edits do not change it.
     censor_words: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    # Transcribe language used for this job. Only "en-US" for now.
+    language_code: Mapped[str] = mapped_column(String(16), nullable=False, default="en-US")
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

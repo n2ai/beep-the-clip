@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.user import User
+from app.services import user_service
 
 _bearer = HTTPBearer()
 
@@ -91,22 +92,10 @@ def get_current_user(
     Creates the row on first login (upsert by cognito_sub).
     """
     claims = _verify_token(credentials.credentials)
-
     cognito_sub: str = claims["sub"]
-    username: str = claims.get("cognito:username", cognito_sub)
-    email: str = claims.get("email", "")
-
-    user = db.query(User).filter(User.cognito_sub == cognito_sub).first()
-
-    if user is None:
-        # First time this user hits the API — create their row
-        user = User(
-            cognito_sub=cognito_sub,
-            username=username,
-            email=email,
-        )
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-
-    return user
+    return user_service.get_or_create_user(
+        db,
+        cognito_sub=cognito_sub,
+        username=claims.get("cognito:username", cognito_sub),
+        email=claims.get("email", ""),
+    )

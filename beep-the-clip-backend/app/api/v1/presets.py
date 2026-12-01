@@ -1,46 +1,15 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.exc import IntegrityError
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
 from app.db.session import get_db
-from app.models.censor_preset import CensorPreset
 from app.models.user import User
-from app.models.workspace import Workspace
 from app.schemas.preset import PresetCreate, PresetResponse, PresetUpdate
+from app.services import preset_service
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/presets", tags=["presets"])
-
-MAX_PRESETS_PER_WORKSPACE = 50
-DUPLICATE_NAME = "A preset with this name already exists in this workspace."
-
-
-def _get_owned_workspace(db: Session, workspace_id: uuid.UUID, user: User) -> Workspace:
-    workspace = (
-        db.query(Workspace)
-        .filter(
-            Workspace.id == workspace_id,
-            Workspace.owner_id == user.id,
-            Workspace.status != "archived",
-        )
-        .first()
-    )
-    if workspace is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
-    return workspace
-
-
-def _get_preset(db: Session, workspace_id: uuid.UUID, preset_id: uuid.UUID) -> CensorPreset:
-    preset = (
-        db.query(CensorPreset)
-        .filter(CensorPreset.id == preset_id, CensorPreset.workspace_id == workspace_id)
-        .first()
-    )
-    if preset is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found.")
-    return preset
 
 
 @router.get("", response_model=list[PresetResponse])
@@ -49,13 +18,7 @@ def list_presets(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _get_owned_workspace(db, workspace_id, current_user)
-    return (
-        db.query(CensorPreset)
-        .filter(CensorPreset.workspace_id == workspace_id)
-        .order_by(CensorPreset.name)
-        .all()
-    )
+    return preset_service.list_presets(db, current_user, workspace_id)
 
 
 @router.post("", response_model=PresetResponse, status_code=status.HTTP_201_CREATED)
@@ -65,24 +28,7 @@ def create_preset(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _get_owned_workspace(db, workspace_id, current_user)
-
-    count = db.query(CensorPreset).filter(CensorPreset.workspace_id == workspace_id).count()
-    if count >= MAX_PRESETS_PER_WORKSPACE:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"A workspace can have at most {MAX_PRESETS_PER_WORKSPACE} presets.",
-        )
-
-    preset = CensorPreset(workspace_id=workspace_id, name=body.name, words=body.words)
-    db.add(preset)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_NAME)
-    db.refresh(preset)
-    return preset
+    return preset_service.create_preset(db, current_user, workspace_id, body.name, body.words)
 
 
 @router.patch("/{preset_id}", response_model=PresetResponse)
@@ -93,20 +39,7 @@ def update_preset(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _get_owned_workspace(db, workspace_id, current_user)
-    preset = _get_preset(db, workspace_id, preset_id)
-
-    if body.name is not None:
-        preset.name = body.name
-    if body.words is not None:
-        preset.words = body.words
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=DUPLICATE_NAME)
-    db.refresh(preset)
-    return preset
+    return preset_service.update_preset(db, current_user, workspace_id, preset_id, body.name, body.words)
 
 
 @router.delete("/{preset_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -116,8 +49,4 @@ def delete_preset(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # Jobs keep their own word snapshot, so deleting a preset never changes past results.
-    _get_owned_workspace(db, workspace_id, current_user)
-    preset = _get_preset(db, workspace_id, preset_id)
-    db.delete(preset)
-    db.commit()
+    preset_service.delete_preset(db, current_user, workspace_id, preset_id)

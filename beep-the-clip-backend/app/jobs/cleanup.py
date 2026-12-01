@@ -22,13 +22,12 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
 
-import boto3
-from botocore.exceptions import ClientError
 from sqlalchemy import exists, func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.integrations import storage
 from app.models import AnalysisJob, Video, Workspace
 
 logger = logging.getLogger("cleanup")
@@ -73,14 +72,12 @@ def _delete_stale_pending_videos(db: Session, now: datetime, dry_run: bool) -> i
     if dry_run or not videos:
         return len(videos)
 
-    s3 = boto3.client("s3", region_name=settings.AWS_REGION)
     deleted = 0
     for video in videos:
         # The PUT may have succeeded even though confirm never ran, so remove the object too.
-        # Deleting a key that does not exist is not an error in S3.
         try:
-            s3.delete_object(Bucket=settings.S3_BUCKET_NAME, Key=video.s3_key)
-        except ClientError:
+            storage.delete_object(video.s3_key)
+        except storage.StorageError:
             logger.exception("Could not delete S3 object for video %s; keeping its row.", video.id)
             continue
         db.delete(video)

@@ -1,4 +1,4 @@
-import { Upload } from "lucide-react"
+import { Info, Upload } from "lucide-react"
 import { useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import {
@@ -124,6 +124,16 @@ export function UploadDialog({
         </DialogHeader>
 
         <div className="space-y-5">
+          {/* Must match ANALYSIS_LANGUAGE in the backend (app/services/video_service.py). */}
+          <div className="flex gap-2 rounded-lg border border-border bg-muted/50 p-3 text-sm" role="note">
+            <Info className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <p className="text-muted-foreground">
+              Speech analysis supports <span className="font-medium text-foreground">English only</span> for
+              now. Vietnamese and Swedish can't be detected automatically, so speech in those languages
+              won't be analyzed correctly.
+            </p>
+          </div>
+
           <div className="flex items-center gap-3">
             <input
               ref={inputRef}

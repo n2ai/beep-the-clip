@@ -4,7 +4,7 @@ Tài liệu này mô tả cách thiết kế và triển khai dự án. Cập nh
 
 ## 1. Mục tiêu
 
-Ứng dụng kiểm duyệt video. User upload video, hệ thống tự quét hình ảnh (Rekognition) và lời nói (Transcribe), đánh dấu các đoạn có vấn đề kèm timestamp, loại vi phạm và confidence để review trên dashboard.
+Ứng dụng beep lời nói tục trong video. User upload video, hệ thống chuyển lời nói thành chữ (Transcribe), so với danh sách từ cấm của user, rồi đánh dấu các đoạn cần beep kèm timestamp và confidence để review trên dashboard. Hiện chỉ phân tích tiếng Anh.
 
 Phạm vi giai đoạn này: auth, quản lý workspace, upload video, pipeline phân tích, hiển thị kết quả. Chưa làm: render bản "Edited" (beep/cắt), thanh toán, tier trả phí.
 
@@ -19,17 +19,17 @@ Phạm vi giai đoạn này: auth, quản lý workspace, upload video, pipeline 
 | Backend | FastAPI (Python 3.12), SQLAlchemy 2, Alembic | Layered architecture, không DDD |
 | Database | PostgreSQL (RDS khi deploy, Docker khi local) | |
 | Upload | Browser PUT thẳng lên S3 bằng presigned URL | Video không đi qua backend, không tốn băng thông ECS |
-| Định dạng video | **Chỉ MP4** (H.264) | Rekognition Video cần H.264 trong MP4/MOV, Transcribe batch không nhận MOV (đã kiểm tra docs AWS). Chuyển định dạng (MediaConvert) để sau |
+| Định dạng video | **Chỉ MP4** | Transcribe batch không nhận MOV (đã kiểm tra docs AWS). Chuyển định dạng (MediaConvert/ffmpeg) để sau |
 | Khớp từ cấm | Trong Lambda, không dùng vocabulary filter của Transcribe | Filter giới hạn 100 cái mỗi account (không tăng được), chỉ khớp từ đơn, không khớp cụm. Danh sách từ đi kèm tin nhắn SQS nên Lambda không cần gọi backend để lấy |
-| Ngôn ngữ Transcribe | Chưa chốt | Đặt cố định, cho user chọn, hay nhận diện tự động |
+| Ngôn ngữ phân tích | **Chỉ `en-US`** | Transcribe không tự nhận diện được tiếng Việt và tiếng Thụy Điển. Popup upload báo cho user. Lưu ở `analysis_jobs.language_code` và gửi kèm tin nhắn SQS. Tiếng Việt cắm vào placeholder ở `beep-the-clip-infra/lambda/analyze_transcript/detection/vietnamese.py` |
 | Kích thước tối đa | 2 GB mỗi file | |
 | Xử lý nền | S3 → SQS (có DLQ) → EventBridge Pipe → Step Functions | Bền, có retry, backend không biết state machine |
-| Phân tích | Rekognition Video (hình), Transcribe (lời nói), chạy song song | |
+| Phân tích | Chỉ Transcribe (lời nói). **Bỏ Rekognition** | Rekognition chỉ phân tích hình, không bắt được lời tục, và giá khoảng $0,10/phút so với $0,006/phút của Transcribe (ví dụ trên trang giá, us-east-1). Cột `flagged_segments.source` giữ lại nếu sau này thêm kiểm duyệt hình |
 | IaC | AWS CDK (TypeScript), thư mục `beep-the-clip-infra` | |
-| Region | `us-east-2` | Cần kiểm tra Rekognition Video và Transcribe đủ tính năng ở region này |
+| Region | `us-east-2` | Transcribe batch có ở Ohio (đã kiểm tra trang endpoint) |
 | Quota | Giới hạn workspace theo tier (free = 3) | Lưu ở `users.workspace_limit` |
 
-Lý do không dùng DDD: logic chủ yếu là CRUD và điều phối AWS. Backend là lớp mỏng. Không có service layer cho đến khi một logic được dùng ở nhiều endpoint.
+Backend dùng layered architecture (không DDD): controller (`app/api`) chỉ nhận request, gọi service, trả response. Logic nghiệp vụ nằm ở `app/services`. Gọi AWS nằm ở `app/integrations`. Xem mục 6.
 
 ## 3. Kiến trúc tổng thể
 
@@ -42,16 +42,15 @@ flowchart LR
     API --> DB[(PostgreSQL<br/>RDS)]
     API -->|presigned URL| S3
     API -->|SendMessage| SQS[SQS]
-    SQS -->|sau 3 lần lỗi| DLQ[DLQ]
+    SQS -->|sau 5 lần lỗi| DLQ[DLQ]
     SQS --> PIPE[EventBridge Pipe]
     PIPE --> SFN[Step Functions]
-    SFN --> REK[Rekognition Video]
-    SFN --> TRX[Transcribe]
-    SFN --> LMB[Lambda merge]
-    LMB -->|kết quả| API
+    SFN --> TRX[Transcribe en-US]
+    SFN --> LMB[Lambda detect]
+    LMB -->|segments + trạng thái| API
 ```
 
-Mạng khi deploy: `Internet → ALB (public subnet) → ECS (private subnet) → RDS (private subnet)`. Amplify, Cognito, S3, SQS, Step Functions, Rekognition, Transcribe là dịch vụ có endpoint public, không cần VPC. Chỉ ECS, RDS và (nếu có) Lambda chạm RDS nằm trong VPC.
+Mạng khi deploy: `Internet → ALB (public subnet) → ECS (private subnet) → RDS (private subnet)`. Amplify, Cognito, S3, SQS, Step Functions, Transcribe là dịch vụ có endpoint public, không cần VPC. Chỉ ECS, RDS và (nếu có) Lambda chạm RDS nằm trong VPC.
 
 ## 4. Trạng thái hiện tại
 
@@ -65,7 +64,7 @@ Mạng khi deploy: `Internet → ALB (public subnet) → ECS (private subnet) �
 - Code CDK cho Phase 2c đã viết và có test (chưa deploy): xem mục 11b.
 - Local: Docker Compose chạy `db` và `api`.
 
-Chưa làm: liệt kê video, phát video, deploy pipeline (Phase 2c), Rekognition/Transcribe, `flagged_segments`, bản Edited, cleanup workspace `hidden`, deploy backend lên AWS.
+Chưa làm: gọi Transcribe trong state machine, Lambda detect, ghi `flagged_segments`, hiển thị segment, bản Edited, deploy backend lên AWS.
 
 ## 5. Frontend
 
@@ -91,13 +90,23 @@ Quy ước:
 
 ```
 app/
-  api/v1/        workspaces.py, videos.py, router.py
-  core/          config.py (pydantic-settings), auth.py (JWT)
-  db/            base.py, session.py
-  models/        user, workspace, video, analysis_job, flagged_segment
-  schemas/       Pydantic request/response
-alembic/versions/0001_initial_schema.py
+  api/
+    errors.py      map lỗi của service sang HTTP (404, 409, 403, 422, 502), dạng {"detail": "..."}
+    v1/            controller: workspaces, videos, presets, internal, router
+  services/        logic nghiệp vụ: workspace, video, preset, job, user, errors
+  integrations/    storage.py (S3), queue.py (SQS); bọc boto3, ném lỗi riêng
+  core/            config.py, auth.py (verify JWT), words.py (chuẩn hóa danh sách từ)
+  db/              base.py, session.py
+  models/          user, workspace, video, analysis_job, flagged_segment, censor_preset
+  schemas/         Pydantic request/response
+  jobs/cleanup.py  dọn dẹp hằng ngày
+alembic/versions/  0001, 0002 (preset, censor_words, failure_reason), 0003 (language_code)
 ```
+
+Quy tắc phân tầng:
+- **Controller** (`app/api/v1`): đọc request, gọi đúng một hàm service, trả response. Không truy vấn DB trực tiếp. Hai ngoại lệ là kiểm tra danh tính: `get_current_user` (JWT) và `require_internal_token`.
+- **Service** (`app/services`): kiểm tra quyền sở hữu, quy tắc nghiệp vụ, transaction. Không import FastAPI. Báo lỗi bằng `NotFoundError`, `ConflictError`, `LimitExceededError`, `InvalidInputError`, `UpstreamError`; `app/api/errors.py` đổi sang mã HTTP.
+- **Integration** (`app/integrations`): nơi duy nhất gọi boto3. Ném `StorageError` hoặc `QueueError`, service quyết định thông báo cho user.
 
 Models là cấu trúc bảng (SQLAlchemy). Schemas là hợp đồng request/response của API (Pydantic). Hai thứ tách riêng để không lộ cấu trúc DB ra API.
 
@@ -126,7 +135,7 @@ Endpoint hiện có (tiền tố `/api/v1`):
 
 Quy tắc của endpoint nội bộ: chỉ cho phép `queued → running → completed`, hoặc `failed` từ `queued`/`running`. Gửi lại đúng trạng thái hiện tại trả 200 (không đổi gì). Chuyển trạng thái không hợp lệ trả 409. Khi `INTERNAL_API_TOKEN` chưa đặt, mọi lời gọi trả 401.
 
-Endpoint dự kiến: `GET /workspaces/{id}/videos`, `GET /videos/{id}/playback-url` (presigned GET), `GET /videos/{id}/segments`, và một endpoint nội bộ nhận kết quả từ Lambda (nếu chọn phương án b ở mục 12).
+Endpoint dự kiến: `GET /videos/{id}/segments`, và một endpoint nội bộ nhận segment từ Lambda.
 
 ## 7. Data model
 
@@ -147,7 +156,7 @@ Trạng thái:
 | `videos.status` | `pending`, `uploaded`, `processing`, `ready` (không có cờ), `flagged`, `failed` |
 | `analysis_jobs.status` | `queued`, `running`, `completed`, `failed` |
 
-`flagged_segments`: `start_time`, `end_time` (giây), `source` (`rekognition` hoặc `transcribe`), `violation_type`, `confidence` (0 đến 100), `raw_response` (JSONB để debug). Có cả `video_id` và `job_id` để truy vấn theo video mà không cần join qua job.
+`flagged_segments`: `start_time`, `end_time` (giây), `source` (hiện chỉ `transcribe`; giữ cột để sau này thêm nguồn khác), `violation_type`, `confidence` (0 đến 100), `raw_response` (JSONB để debug). Có cả `video_id` và `job_id` để truy vấn theo video mà không cần join qua job.
 
 `analysis_jobs` tách khỏi `videos` vì một video có thể phân tích lại nhiều lần.
 
@@ -206,39 +215,42 @@ Tin nhắn chỉ chứa định danh:
 
 ### 9.2 Hàng đợi
 
-- SQS standard queue, giao ít nhất một lần, nên **worker phải idempotent**. Trước khi chạy, kiểm tra job chưa ở `running` hoặc `completed`. Nếu không, bạn trả tiền Rekognition hai lần cho một video.
+- SQS standard queue, giao ít nhất một lần, nên **worker phải idempotent**. Trước khi chạy, kiểm tra job chưa ở `running` hoặc `completed`. Nếu không, bạn trả tiền Transcribe hai lần cho một video.
 - DLQ với `maxReceiveCount = 5` (docs AWS khuyên ít nhất 5 để Pipe bị throttle không đẩy nhầm tin tốt vào DLQ). CloudWatch alarm khi DLQ có tin.
 - DLQ không tự cập nhật DB. Cần một cơ chế đánh dấu job `failed` khi tin vào DLQ (Lambda nhỏ đọc DLQ, hoặc job quét job treo).
 - EventBridge Pipe: poll SQS, khởi động state machine, xóa tin khi `StartExecution` thành công. Pipe chỉ là ống nối, không đọc hay xử lý video. Với Standard workflow, Pipe chỉ gọi bất đồng bộ, nên tin bị xóa ngay khi execution bắt đầu, không phải khi xử lý xong. Retry và DLQ của SQS chỉ bảo vệ bước khởi động. Lỗi trong lúc xử lý phải xử lý bằng `Retry` và `Catch` trong state machine (mục 9.3). Cần kiểm tra lại điểm này trên docs EventBridge Pipes khi dựng CDK.
-- Rekognition và Transcribe tự đọc video từ S3 qua địa chỉ truyền vào, bằng quyền của role state machine. Video không đi qua backend, Pipe hay Lambda.
+- Transcribe tự đọc video từ S3 qua địa chỉ truyền vào, bằng quyền của role state machine. Video không đi qua backend, Pipe hay Lambda.
 
 ### 9.3 State machine (Standard)
 
 ```
 MarkRunning (job=running, video=processing)
-  → Parallel
-      nhánh hình:  StartContentModeration → Wait 30s → GetContentModeration → Choice (loop đến SUCCEEDED)
-      nhánh tiếng: StartTranscriptionJob  → Wait 30s → GetTranscriptionJob  → Choice (loop đến COMPLETED)
-  → Lambda merge → ghi flagged_segments → job=completed, video=flagged hoặc ready
-  Bất kỳ nhánh lỗi → job=failed, video=failed, lưu error_message
+  → StartTranscriptionJob (LanguageCode = message.language_code, hiện luôn en-US)
+  → Wait 30s → GetTranscriptionJob → Choice (loop đến COMPLETED, có giới hạn số vòng)
+  → Lambda detect → gửi segment về backend → job=completed, video=flagged hoặc ready
+  Lỗi ở bất kỳ bước nào → job=failed, video=failed, lưu error_message
 ```
 
 Mỗi `Task` cần `Retry` cho lỗi tạm thời (throttling, lỗi dịch vụ) và `Catch` dẫn tới state `MarkFailed`. Đây là lớp chịu lỗi chính của pipeline, vì SQS không retry khi execution đã bắt đầu.
 
-Rekognition và Transcribe chạy bất đồng bộ nên cần vòng lặp Wait/Get/Choice. Cần giới hạn số vòng để tránh lặp vô hạn.
+Transcribe chạy bất đồng bộ nên cần vòng lặp Wait/Get/Choice. Cần giới hạn số vòng để tránh lặp vô hạn.
 
-### 9.4 Lambda merge
+### 9.4 Lambda detect
 
-- Nhận kết quả hai nhánh, gộp thành danh sách đoạn có `start_time`, `end_time`, `source`, `violation_type`, `confidence`.
-- Rekognition cho nhãn kiểm duyệt kèm timestamp mili giây.
-- Transcribe cho transcript có timestamp từng từ. Từ tục được đối chiếu với từ điển do mình quản lý, trong Lambda (đề xuất, xem mục 12).
+Code: `beep-the-clip-infra/lambda/analyze_transcript/detection/` (thư viện chuẩn, có unit test ở `test/lambda/test_detection.py`). Chưa nối vào state machine.
+
+- `parse_transcribe_output`: lấy các từ (`pronunciation`) kèm `start_time`, `end_time`, confidence từ kết quả Transcribe, bỏ dấu câu.
+- `get_detector(language_code)`: chọn bộ detect theo ngôn ngữ của job. Chỉ đăng ký `en-US`; `vi-VN` trả `UnsupportedLanguageError`.
+- `EnglishWordListDetector`: so khớp nguyên từ, không phân biệt hoa thường, bỏ dấu câu ở hai đầu từ, khớp cụm trên các từ liên tiếp, ưu tiên mục dài nhất, không stemming. Confidence của đoạn là confidence thấp nhất của các từ, nhân 100.
+- Từ bị Transcribe tự che (từ nhạy cảm về chủng tộc) được đánh cờ `masked_by_transcribe`. Giả định: từ bị che hiện là dấu `*`. **Chưa kiểm chứng**, cần xem transcript thật.
+- `VietnameseDetector` là placeholder (`NotImplementedError`), ghi sẵn các lưu ý: giữ dấu khi so, âm tiết, teencode, video trộn ngôn ngữ, độ chính xác chưa biết.
 
 ### 9.5 Quyền
 
 Mỗi thành phần một role, quyền tối thiểu:
 - Backend (ECS task role): `sqs:SendMessage` trên một queue, `s3:PutObject` và `s3:GetObject` trên `videos/*`.
 - Pipe: đọc SQS, `states:StartExecution`.
-- State machine: Rekognition, Transcribe, `s3:GetObject`, `lambda:InvokeFunction`.
+- State machine: Transcribe, `s3:GetObject`, `lambda:InvokeFunction`.
 - Local dev dùng access key của IAM user `beep-the-clip-backend` trong `.env.docker`. Khi deploy lên ECS, xóa các biến `AWS_*` và dùng task role.
 
 ## 10. Bảo mật
@@ -296,7 +308,7 @@ Job `failed` được giữ lại để xem lý do. Job lỗi trong pipeline có
 
 Thư mục `beep-the-clip-infra` (CDK TypeScript, region `us-east-2`). Stack `BeepTheClipInfra` tạo: queue SQS và DLQ, alarm DLQ, EventBridge Pipe, state machine Standard, Lambda `update_job_status` (Python, chỉ dùng thư viện chuẩn).
 
-Luồng: `SQS → Pipe → state machine → Lambda → POST /api/v1/internal/jobs/{id}/status`. State machine hiện chỉ làm `ParseMessage → MarkRunning → Wait 10s → MarkCompleted`. Lỗi đi sang `MarkFailed → Fail`. Lambda báo lỗi tạm thời (mạng, 5xx) bằng `TransientBackendError`, state machine retry 3 lần. Lỗi 4xx dùng `PermanentBackendError`, không retry. Phase 2d thay `Wait` bằng nhánh Rekognition và Transcribe.
+Luồng: `SQS → Pipe → state machine → Lambda → POST /api/v1/internal/jobs/{id}/status`. State machine hiện chỉ làm `ParseMessage → MarkRunning → Wait 10s → MarkCompleted`. Lỗi đi sang `MarkFailed → Fail`. Lambda báo lỗi tạm thời (mạng, 5xx) bằng `TransientBackendError`, state machine retry 3 lần. Lỗi 4xx dùng `PermanentBackendError`, không retry. Phase 2d thay `Wait` bằng Transcribe và Lambda detect.
 
 Lambda không gọi được `localhost`, nên backend local mở ra bằng tunnel HTTPS. Lambda gửi token chia sẻ trong header `X-Internal-Token`. Hạ tầng từ chối URL không phải `https://` và token ngắn hơn 32 ký tự.
 
@@ -321,11 +333,12 @@ Lưu ý bảo mật (chỉ chấp nhận cho dev):
 | Phase | Nội dung | Trạng thái |
 |---|---|---|
 | 0 | Auth, workspace, upload cơ bản | Xong, chờ kiểm thử upload trên S3 |
-| 1 + 3 | Liệt kê video, presigned GET, player, polling 3 giây, preset, snapshot từ cấm, cron dọn dẹp | Code xong, frontend build sạch. Backend chưa chạy migration 0002 và chưa test |
+| 1 + 3 | Liệt kê video, presigned GET, player, polling 3 giây, preset, snapshot từ cấm, cron dọn dẹp | Xong. Migration 0002, 0003 đã chạy, endpoint đã test bằng TestClient. Giao diện chưa test trên trình duyệt |
+| — | Tách service layer và integration layer ở backend | Xong, hành vi endpoint không đổi |
 | 2a | SQS, DLQ (tạo tay trên console, sẽ do CDK quản lý ở 2c), alarm DLQ chưa có | Xong phần queue |
 | 2b | `confirm` gửi SQS, kiểm tra tin trong SQS Console | Xong |
 | 2c | CDK: queue + DLQ + alarm + Pipe + state machine (chỉ đổi trạng thái job) + Lambda gọi backend qua tunnel | Xong. Đã deploy (stack `BeepTheClipInfra`) và test end-to-end: upload → job `completed`, video `ready` trong khoảng 13 giây |
-| 2d | Rekognition, Transcribe, Lambda merge, ghi `flagged_segments` | Chưa |
+| 2d | Transcribe (en-US) trong state machine, Lambda detect, ghi `flagged_segments` | Code detect + unit test xong. Chưa nối vào state machine |
 | 3 | Frontend poll trạng thái, timeline marker theo segment | Chưa |
 | 4 | Bản Edited (beep/cắt), cleanup workspace `hidden`, deploy, tier | Chưa |
 
@@ -333,10 +346,9 @@ Mỗi bước kiểm tra được độc lập trước khi sang bước sau.
 
 ### Quyết định còn mở
 
-1. **Lambda ghi kết quả vào DB**: (a) ghi thẳng RDS, Lambda vào VPC, cần NAT hoặc VPC endpoint (tốn thêm); (b) ghi JSON vào S3 rồi gọi endpoint nội bộ của backend. Nghiêng về (b) cho giai đoạn đầu. Endpoint nội bộ cần xác thực riêng.
-2. **Phát hiện lời tục**: trong Lambda (đề xuất, dễ chỉnh từ điển và có loại vi phạm) hay bằng vocabulary filter của Transcribe.
-3. **Region**: xác nhận `us-east-2` hỗ trợ đủ tính năng Rekognition Video và Transcribe cần dùng.
-4. **Giới hạn độ dài video theo tier**, để chặn chi phí Rekognition và Transcribe.
+1. **Lambda gửi segment về backend**: qua endpoint nội bộ (giống endpoint trạng thái) hay ghi JSON vào S3 rồi để backend đọc. Nghiêng về endpoint nội bộ, đã có sẵn cơ chế token.
+2. **Tiếng Việt**: Transcribe `vi-VN` (user chọn ngôn ngữ, chạy thêm job cho video trộn) hay model khác (Whisper, PhoWhisper). Đề xuất thử nghiệm trên 3 đến 5 clip thật trước khi chọn.
+3. **Giới hạn độ dài video theo tier**, để chặn chi phí Transcribe.
 
 ## 13. Known issues
 
@@ -351,13 +363,14 @@ Các lỗi hoặc điểm yếu đã biết trong code hiện tại:
 7. `filename` do user gửi được đưa thẳng vào khóa S3. Cần chuẩn hóa tên file (bỏ ký tự đặc biệt).
 8. Link "Settings" ở sidebar chưa có route. Mọi đường dẫn không khớp chuyển về `/dashboard`.
 9. Mật khẩu người dùng DB local (`beep/beep`) chỉ dùng cho dev. Không dùng cho môi trường thật.
-10. Chưa có test tự động ở backend và frontend.
+10. Chưa có test tự động ở backend và frontend (chỉ có unit test cho detection và test CDK).
+11. Lỗi ký presigned PUT ở `upload-url` giờ trả 502 (trước là 500, và không còn để lộ nội dung lỗi của AWS trong `detail`).
 
 ## 14. Chi phí (ước lượng, cần kiểm tra lại trên trang giá AWS)
 
 - Cognito: 50.000 MAU miễn phí mỗi tháng.
 - Dữ liệu vào AWS (upload) miễn phí. Dữ liệu ra internet (xem video) tính tiền. CloudFront phía trước S3 rẻ hơn S3 trực tiếp, nên cân nhắc khi cho user xem video.
-- Rekognition Video và Transcribe tính theo phút video. Khi test, dùng clip dưới 30 giây.
+- Transcribe batch tính theo giây, ví dụ trên trang giá là $0,006/phút (us-east-1; chưa đọc được bảng giá Ohio). Video 10 phút khoảng $0,06.
 - NAT Gateway khoảng $32 mỗi tháng nếu chạy liên tục, chưa tính phí dữ liệu.
 - RDS và ECS Fargate tốn tiền theo giờ khi chạy. Chỉ bật khi cần. Budget alert chỉ cảnh báo, không tự chặn chi tiêu.
 - `cdk destroy` xóa toàn bộ stack khi muốn dừng chi phí.

@@ -5,12 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.core.words import MAX_WORDS
 
-# Rekognition Video needs H.264 in MP4/MOV, and Transcribe does not accept MOV,
-# so MP4 is the only format that works for both.
-ALLOWED_CONTENT_TYPES = {"video/mp4"}
-
-# Max file size: 2 GB
-MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024
+# Allowed types and size limits are business rules: see app/services/video_service.py.
 
 
 class UploadUrlRequest(BaseModel):
