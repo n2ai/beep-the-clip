@@ -131,11 +131,14 @@ Endpoint hiện có (tiền tố `/api/v1`):
 | GET | `/videos/{id}/playback-url` | Presigned GET 15 phút để `<video>` đọc thẳng từ S3 private |
 | GET, POST | `/workspaces/{id}/presets` | Danh sách, tạo preset (tối đa 50 mỗi workspace, tên không trùng) |
 | PATCH, DELETE | `/workspaces/{id}/presets/{preset_id}` | Sửa, xóa preset |
-| POST | `/internal/jobs/{id}/status` | Chỉ cho Lambda. Header `X-Internal-Token` thay cho JWT. Đổi `analysis_jobs.status` và `videos.status` |
+| GET | `/videos/{id}/segments` | Đoạn bị cờ của lần phân tích hoàn tất gần nhất, theo thứ tự thời gian |
+| POST | `/internal/jobs/{id}/status` | Chỉ cho Lambda. Header `X-Internal-Token` thay cho JWT. Nhận `running` hoặc `failed` |
+| POST | `/internal/jobs/{id}/results` | Chỉ cho Lambda. Lưu segment và hoàn tất job trong cùng một transaction |
 
-Quy tắc của endpoint nội bộ: chỉ cho phép `queued → running → completed`, hoặc `failed` từ `queued`/`running`. Gửi lại đúng trạng thái hiện tại trả 200 (không đổi gì). Chuyển trạng thái không hợp lệ trả 409. Khi `INTERNAL_API_TOKEN` chưa đặt, mọi lời gọi trả 401.
-
-Endpoint dự kiến: `GET /videos/{id}/segments`, và một endpoint nội bộ nhận segment từ Lambda.
+Quy tắc của endpoint nội bộ:
+- `status`: chỉ cho phép `queued → running`, hoặc `failed` từ `queued`/`running`. Không nhận `completed`: job chỉ hoàn tất qua `results`, để segment và trạng thái luôn đi cùng nhau.
+- `results`: job phải đang `running`. Video thành `flagged` nếu có ít nhất một segment, ngược lại `ready`. Gọi lại khi job đã `completed` thì trả 200 và không đổi gì, nên không bao giờ bị nhân đôi segment. Tối đa 20.000 segment mỗi lần.
+- Gửi lại đúng trạng thái hiện tại trả 200 (không đổi gì). Chuyển trạng thái không hợp lệ trả 409. Khi `INTERNAL_API_TOKEN` chưa đặt, mọi lời gọi trả 401.
 
 ## 7. Data model
 
@@ -224,12 +227,20 @@ Tin nhắn chỉ chứa định danh:
 ### 9.3 State machine (Standard)
 
 ```
-MarkRunning (job=running, video=processing)
-  → StartTranscriptionJob (LanguageCode = message.language_code, hiện luôn en-US)
-  → Wait 30s → GetTranscriptionJob → Choice (loop đến COMPLETED, có giới hạn số vòng)
-  → Lambda detect → gửi segment về backend → job=completed, video=flagged hoặc ready
-  Lỗi ở bất kỳ bước nào → job=failed, video=failed, lưu error_message
+ParseMessage → MarkRunning (job=running, video=processing)
+  → StartTranscription (tên job beep-{job_id}, LanguageCode = message.language_code,
+                        ghi kết quả vào s3://<bucket>/transcripts/{job_id}.json)
+      ConflictException (job đã được bắt đầu trước đó) → vào thẳng vòng chờ
+  → vòng chờ: Wait 20s → GetTranscription → Choice
+      COMPLETED → AnalyzeTranscript (Lambda): đọc transcript từ S3, detect,
+                  POST /internal/jobs/{id}/results → job=completed, video=flagged hoặc ready
+      FAILED    → MarkFailed (error_message = FailureReason của Transcribe)
+      còn lại   → đếm vòng, tối đa 150 vòng (50 phút) rồi MarkFailed (TranscriptionTimedOut)
+  Lỗi ở bất kỳ bước nào → MarkFailed → job=failed, video=failed
+  State machine tự dừng sau 60 phút.
 ```
+
+Transcript được giữ trong bucket ở `transcripts/`. Khi user sửa preset, có thể chạy lại phần detect trên transcript cũ mà không phải trả tiền Transcribe lần nữa (chưa làm). Transcribe đọc video và ghi transcript bằng quyền của role state machine: `s3:GetObject`, `s3:ListBucket` trên `videos/*`, và `s3:PutObject` trên `transcripts/*`. `StartTranscriptionJob` và `GetTranscriptionJob` không có resource type trong IAM, nên quyền Transcribe là `Resource: "*"`.
 
 Mỗi `Task` cần `Retry` cho lỗi tạm thời (throttling, lỗi dịch vụ) và `Catch` dẫn tới state `MarkFailed`. Đây là lớp chịu lỗi chính của pipeline, vì SQS không retry khi execution đã bắt đầu.
 
@@ -237,7 +248,7 @@ Transcribe chạy bất đồng bộ nên cần vòng lặp Wait/Get/Choice. C�
 
 ### 9.4 Lambda detect
 
-Code: `beep-the-clip-infra/lambda/analyze_transcript/detection/` (thư viện chuẩn, có unit test ở `test/lambda/test_detection.py`). Chưa nối vào state machine.
+Code: `beep-the-clip-infra/lambda/analyze_transcript/` (`handler.py`, `backend.py`, thư mục `detection/`). Chỉ dùng thư viện chuẩn, cộng boto3 có sẵn trong runtime Lambda để đọc S3. Unit test ở `test/lambda/`. Lambda đọc transcript từ S3 thay vì nhận qua state machine, vì transcript của video dài vượt giới hạn 256 KB của Step Functions.
 
 - `parse_transcribe_output`: lấy các từ (`pronunciation`) kèm `start_time`, `end_time`, confidence từ kết quả Transcribe, bỏ dấu câu.
 - `get_detector(language_code)`: chọn bộ detect theo ngôn ngữ của job. Chỉ đăng ký `en-US`; `vi-VN` trả `UnsupportedLanguageError`.
@@ -308,7 +319,7 @@ Job `failed` được giữ lại để xem lý do. Job lỗi trong pipeline có
 
 Thư mục `beep-the-clip-infra` (CDK TypeScript, region `us-east-2`). Stack `BeepTheClipInfra` tạo: queue SQS và DLQ, alarm DLQ, EventBridge Pipe, state machine Standard, Lambda `update_job_status` (Python, chỉ dùng thư viện chuẩn).
 
-Luồng: `SQS → Pipe → state machine → Lambda → POST /api/v1/internal/jobs/{id}/status`. State machine hiện chỉ làm `ParseMessage → MarkRunning → Wait 10s → MarkCompleted`. Lỗi đi sang `MarkFailed → Fail`. Lambda báo lỗi tạm thời (mạng, 5xx) bằng `TransientBackendError`, state machine retry 3 lần. Lỗi 4xx dùng `PermanentBackendError`, không retry. Phase 2d thay `Wait` bằng Transcribe và Lambda detect.
+Luồng: `SQS → Pipe → state machine → Transcribe → Lambda → backend`. Chi tiết state machine ở mục 9.3. Hai Lambda: `UpdateJobStatusFn` (báo `running`/`failed`) và `AnalyzeTranscriptFn` (detect, gửi kết quả). Cả hai báo lỗi tạm thời (mạng, 5xx) bằng `TransientBackendError`, và state machine retry 3 lần. Lỗi 4xx dùng `PermanentBackendError`, không retry. Stack nhận thêm `videoBucketName` (mặc định `beep-the-clip-videos`, đổi bằng biến `VIDEO_BUCKET_NAME`).
 
 Lambda không gọi được `localhost`, nên backend local mở ra bằng tunnel HTTPS. Lambda gửi token chia sẻ trong header `X-Internal-Token`. Hạ tầng từ chối URL không phải `https://` và token ngắn hơn 32 ký tự.
 
@@ -338,7 +349,7 @@ Lưu ý bảo mật (chỉ chấp nhận cho dev):
 | 2a | SQS, DLQ (tạo tay trên console, sẽ do CDK quản lý ở 2c), alarm DLQ chưa có | Xong phần queue |
 | 2b | `confirm` gửi SQS, kiểm tra tin trong SQS Console | Xong |
 | 2c | CDK: queue + DLQ + alarm + Pipe + state machine (chỉ đổi trạng thái job) + Lambda gọi backend qua tunnel | Xong. Đã deploy (stack `BeepTheClipInfra`) và test end-to-end: upload → job `completed`, video `ready` trong khoảng 13 giây |
-| 2d | Transcribe (en-US) trong state machine, Lambda detect, ghi `flagged_segments` | Code detect + unit test xong. Chưa nối vào state machine |
+| 2d | Transcribe (en-US) trong state machine, Lambda detect, ghi `flagged_segments`, hiện segment trên UI | Đã deploy (stack `UPDATE_COMPLETE`). Migration 0004 đã chạy, endpoint `results` và `segments` đã test. Chưa test end-to-end với video thật |
 | 3 | Frontend poll trạng thái, timeline marker theo segment | Chưa |
 | 4 | Bản Edited (beep/cắt), cleanup workspace `hidden`, deploy, tier | Chưa |
 
@@ -360,7 +371,9 @@ Các lỗi hoặc điểm yếu đã biết trong code hiện tại:
 4. Đăng nhập với tài khoản chưa xác nhận chuyển sang `/confirm` chỉ với email, trong khi `ConfirmPage` cần cả `username` và sẽ đẩy về `/register`.
 5. Sidebar dùng `MOCK_USER` cố định. Cần lấy từ Cognito (`fetchUserAttributes`) hoặc từ backend.
 6. Backend dùng `jwt.decode(..., audience=COGNITO_CLIENT_ID)` trên access token. Access token của Cognito dùng claim `client_id`, không có `aud`. Cần kiểm tra lại, và nên tự kiểm tra `token_use == "access"` và `client_id`.
-7. `filename` do user gửi được đưa thẳng vào khóa S3. Cần chuẩn hóa tên file (bỏ ký tự đặc biệt).
+7. Video mới dùng tên file đã chuẩn hóa trong khóa S3 (chỉ chữ, số, `.`, `_`, `-`). Video upload trước thay đổi này vẫn giữ khóa cũ, có thể chứa dấu cách. Chưa kiểm chứng Transcribe có nhận khóa có dấu cách không.
+12. Từ bị Transcribe tự che được giả định hiện ra dưới dạng `***`. Chưa kiểm chứng trên transcript thật.
+13. Transcript trong `transcripts/` không bao giờ bị xóa. Cron dọn dẹp chưa xử lý, và bucket chưa có lifecycle rule.
 8. Link "Settings" ở sidebar chưa có route. Mọi đường dẫn không khớp chuyển về `/dashboard`.
 9. Mật khẩu người dùng DB local (`beep/beep`) chỉ dùng cho dev. Không dùng cho môi trường thật.
 10. Chưa có test tự động ở backend và frontend (chỉ có unit test cho detection và test CDK).

@@ -14,4 +14,6 @@ new BeepTheClipInfraStack(app, 'BeepTheClipInfra', {
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'us-east-2' },
   backendUrl,
   internalToken,
+  // Must match S3_BUCKET_NAME in the backend. Not a secret.
+  videoBucketName: process.env.VIDEO_BUCKET_NAME ?? 'beep-the-clip-videos',
 });

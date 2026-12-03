@@ -28,6 +28,18 @@ class VideoConfirmRequest(BaseModel):
     extra_words: list[str] = Field(default_factory=list, max_length=MAX_WORDS)
 
 
+class SegmentResponse(BaseModel):
+    id: uuid.UUID
+    start_time: float
+    end_time: float
+    matched_text: str | None
+    violation_type: str
+    confidence: float
+    source: str
+
+    model_config = {"from_attributes": True}
+
+
 class PlaybackUrlResponse(BaseModel):
     url: str
     expires_in: int

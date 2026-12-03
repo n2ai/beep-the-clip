@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 
@@ -6,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.integrations import queue, storage
 from app.models.analysis_job import AnalysisJob
+from app.models.flagged_segment import FlaggedSegment
 from app.models.user import User
 from app.models.video import Video
 from app.models.workspace import Workspace
@@ -25,6 +27,18 @@ PLAYBACK_URL_EXPIRY = 900
 # (or Swedish). Vietnamese support plugs in at
 # beep-the-clip-infra/lambda/analyze_transcript/detection/vietnamese.py.
 ANALYSIS_LANGUAGE = "en-US"
+
+
+_UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def safe_object_name(filename: str) -> str:
+    """
+    File name for the S3 key. Only letters, digits, '.', '_' and '-' are kept, so the key is
+    valid in a Transcribe MediaFileUri and in URLs. The original name stays in videos.filename.
+    """
+    name = _UNSAFE_KEY_CHARS.sub("_", filename).strip("._") or "video"
+    return name[-120:]
 
 
 @dataclass(frozen=True)
@@ -79,7 +93,7 @@ def request_upload(
         id=video_id,
         workspace_id=workspace_id,
         filename=filename,
-        s3_key=f"videos/{workspace_id}/{video_id}/{filename}",
+        s3_key=f"videos/{workspace_id}/{video_id}/{safe_object_name(filename)}",
         status="pending",
         file_size_bytes=size_bytes,
         content_type=content_type,
@@ -175,6 +189,25 @@ def confirm_upload(
         raise UpstreamError("Upload saved, but it could not be queued for analysis. Try again.")
 
     return video
+
+
+def list_segments(db: Session, user: User, video_id: uuid.UUID) -> list[FlaggedSegment]:
+    """Flagged segments of the video's latest completed analysis, in time order."""
+    video = get_video(db, user, video_id)
+    latest_job = (
+        db.query(AnalysisJob)
+        .filter(AnalysisJob.video_id == video.id, AnalysisJob.status == "completed")
+        .order_by(AnalysisJob.completed_at.desc())
+        .first()
+    )
+    if latest_job is None:
+        return []
+    return (
+        db.query(FlaggedSegment)
+        .filter(FlaggedSegment.job_id == latest_job.id)
+        .order_by(FlaggedSegment.start_time, FlaggedSegment.end_time)
+        .all()
+    )
 
 
 def playback_url(db: Session, user: User, video_id: uuid.UUID) -> str:

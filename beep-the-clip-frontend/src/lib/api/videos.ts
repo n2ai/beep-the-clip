@@ -31,6 +31,16 @@ export interface Video {
   updated_at: string
 }
 
+export interface FlaggedSegment {
+  id: string
+  start_time: number
+  end_time: number
+  matched_text: string | null
+  violation_type: "censored_word" | "masked_by_transcribe" | string
+  confidence: number
+  source: string
+}
+
 export interface ConfirmOptions {
   preset_ids: string[]
   extra_words: string[]
@@ -57,6 +67,11 @@ export const videosApi = {
 
   confirm(videoId: string, options: ConfirmOptions): Promise<Video> {
     return apiClient.patch(`/api/v1/videos/${videoId}/confirm`, options)
+  },
+
+  /** Flagged segments of the latest completed analysis, in time order. */
+  segments(videoId: string): Promise<FlaggedSegment[]> {
+    return apiClient.get(`/api/v1/videos/${videoId}/segments`)
   },
 
   /** Short-lived presigned GET URL for the <video> element (15 minutes). */

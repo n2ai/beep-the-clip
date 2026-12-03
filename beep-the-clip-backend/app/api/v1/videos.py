@@ -8,6 +8,7 @@ from app.db.session import get_db
 from app.models.user import User
 from app.schemas.video import (
     PlaybackUrlResponse,
+    SegmentResponse,
     UploadUrlRequest,
     UploadUrlResponse,
     VideoConfirmRequest,
@@ -51,6 +52,15 @@ def get_playback_url(
 ):
     url = video_service.playback_url(db, current_user, video_id)
     return PlaybackUrlResponse(url=url, expires_in=video_service.PLAYBACK_URL_EXPIRY)
+
+
+@router.get("/{video_id}/segments", response_model=list[SegmentResponse])
+def list_segments(
+    video_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return video_service.list_segments(db, current_user, video_id)
 
 
 @router.get("/{video_id}", response_model=VideoResponse)
