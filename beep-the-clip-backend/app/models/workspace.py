@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.audio_clip import AudioClip
     from app.models.censor_preset import CensorPreset
     from app.models.user import User
     from app.models.video import Video
@@ -42,4 +43,8 @@ class Workspace(Base):
     # The database deletes presets with the workspace (ON DELETE CASCADE).
     presets: Mapped[list["CensorPreset"]] = relationship(
         "CensorPreset", back_populates="workspace", cascade="all, delete-orphan", passive_deletes=True
+    )
+    # Sound library. Deleted by the database with the workspace (ON DELETE CASCADE).
+    audio_clips: Mapped[list["AudioClip"]] = relationship(
+        "AudioClip", back_populates="workspace", cascade="all, delete-orphan", passive_deletes=True
     )

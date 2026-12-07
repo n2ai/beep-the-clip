@@ -11,7 +11,9 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.workspace import Workspace
     from app.models.analysis_job import AnalysisJob
+    from app.models.edit_template import EditTemplate
     from app.models.flagged_segment import FlaggedSegment
+    from app.models.render import Render
 
 
 class Video(Base):
@@ -49,4 +51,11 @@ class Video(Base):
     )
     flagged_segments: Mapped[list["FlaggedSegment"]] = relationship(
         "FlaggedSegment", back_populates="video", cascade="all, delete-orphan"
+    )
+    # Deleted by the database with the video (ON DELETE CASCADE).
+    edit_template: Mapped["EditTemplate | None"] = relationship(
+        "EditTemplate", back_populates="video", uselist=False, cascade="all, delete-orphan", passive_deletes=True
+    )
+    renders: Mapped[list["Render"]] = relationship(
+        "Render", back_populates="video", cascade="all, delete-orphan", passive_deletes=True
     )
