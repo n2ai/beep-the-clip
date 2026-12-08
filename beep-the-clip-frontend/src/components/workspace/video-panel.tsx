@@ -1,5 +1,6 @@
 import { Loader } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { VideoEditor } from "@/components/workspace/editor/video-editor"
 import { VideoStatusBadge } from "@/components/workspace/video-status"
 import { videosApi, type FlaggedSegment, type Video, type VideoStatus } from "@/lib/api/videos"
 import { errorMessage, formatDateTime, formatSize, formatTimestamp } from "@/lib/format"
@@ -22,11 +23,18 @@ const VIOLATION_LABEL: Record<string, string> = {
 // A presigned URL lasts 15 minutes. On a playback error, fetch a fresh one this many times.
 const MAX_URL_REFRESHES = 2
 
-/** Right side of the workspace: the selected video's player and analysis results. */
+/** Right side of the workspace: the selected video's player, audio editor and analysis results. */
 export function VideoPanel({ video }: { video: Video }) {
   const canPlay = video.status !== "pending"
   const hasResults = video.status === "ready" || video.status === "flagged"
-  const videoRef = useRef<HTMLVideoElement>(null)
+  // State, not a ref: the editor and preview must re-run when a new <video> element mounts.
+  const [videoElement, setVideoElement] = useState<HTMLVideoElement | null>(null)
+  // Same element, for imperative seeking from event handlers (state values must not be mutated).
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const attachVideo = useCallback((element: HTMLVideoElement | null) => {
+    videoRef.current = element
+    setVideoElement(element)
+  }, [])
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [refreshes, setRefreshes] = useState(0)
@@ -73,11 +81,14 @@ export function VideoPanel({ video }: { video: Video }) {
     else setError("This video cannot be played in the browser.")
   }
 
-  function seekTo(seconds: number) {
+  function seek(seconds: number) {
     const player = videoRef.current
-    if (!player) return
-    player.currentTime = seconds
-    void player.play().catch(() => {
+    if (player) player.currentTime = seconds
+  }
+
+  function seekAndPlay(seconds: number) {
+    seek(seconds)
+    void videoRef.current?.play().catch(() => {
       // Autoplay can be blocked; the seek still happened.
     })
   }
@@ -97,7 +108,7 @@ export function VideoPanel({ video }: { video: Video }) {
             <p className="px-4 text-center text-sm text-white/70">{error}</p>
           ) : url ? (
             <video
-              ref={videoRef}
+              ref={attachVideo}
               key={url}
               src={url}
               controls
@@ -111,30 +122,22 @@ export function VideoPanel({ video }: { video: Video }) {
           )}
         </div>
 
-        {duration && segments && segments.length > 0 && (
-          <div className="mx-auto w-full max-w-4xl" aria-label="Flagged parts on the timeline">
-            <div className="relative h-2 w-full rounded-full bg-border">
-              {segments.map((segment) => (
-                <button
-                  key={segment.id}
-                  type="button"
-                  title={`${formatTimestamp(segment.start_time)} ${segment.matched_text ?? ""}`}
-                  aria-label={`Go to ${formatTimestamp(segment.start_time)}`}
-                  onClick={() => seekTo(segment.start_time)}
-                  className="absolute top-0 h-2 min-w-1 rounded-full bg-amber-500 hover:bg-amber-400"
-                  style={{
-                    left: `${(segment.start_time / duration) * 100}%`,
-                    width: `${((segment.end_time - segment.start_time) / duration) * 100}%`,
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-        )}
-
         <p className="mx-auto w-full max-w-4xl text-xs text-muted-foreground">
           {formatSize(video.file_size_bytes)} · Uploaded {formatDateTime(video.created_at)}
         </p>
+
+        {hasResults && duration && segments && (
+          <section className="mx-auto w-full max-w-4xl rounded-lg border border-border p-4" aria-label="Audio edits">
+            <h3 className="mb-3 text-sm font-medium">Edits</h3>
+            <VideoEditor
+              video={video}
+              videoElement={videoElement}
+              duration={duration}
+              segments={segments}
+              onSeek={seek}
+            />
+          </section>
+        )}
 
         <div className="mx-auto w-full max-w-4xl rounded-lg border border-border p-4">
           <h3 className="text-sm font-medium">Analysis</h3>
@@ -154,7 +157,7 @@ export function VideoPanel({ video }: { video: Video }) {
                 <li key={segment.id}>
                   <button
                     type="button"
-                    onClick={() => seekTo(segment.start_time)}
+                    onClick={() => seekAndPlay(segment.start_time)}
                     className="flex w-full items-center gap-3 px-1 py-2 text-left text-sm hover:bg-muted/60"
                   >
                     <span className="w-24 shrink-0 font-mono text-xs text-muted-foreground">

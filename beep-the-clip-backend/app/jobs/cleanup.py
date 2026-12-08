@@ -9,8 +9,10 @@ One pass:
   1. Jobs 'running' longer than CLEANUP_RUNNING_HOURS -> failed, failure_reason='stuck_running'
   2. Jobs 'queued' longer than CLEANUP_QUEUED_HOURS   -> failed, failure_reason='stuck_queued'
   3. Videos 'pending' older than CLEANUP_PENDING_HOURS -> S3 object deleted, then the row
-  4. Workspaces 'hidden' with no videos, older than CLEANUP_HIDDEN_WORKSPACE_HOURS -> deleted
-     (their presets go with them, ON DELETE CASCADE)
+  4. Sounds 'pending' older than CLEANUP_PENDING_HOURS -> S3 object deleted, then the row
+     (a pending sound is never used by an edit: saving an edit requires a 'ready' sound)
+  5. Workspaces 'hidden' with no videos, older than CLEANUP_HIDDEN_WORKSPACE_HOURS -> deleted
+     (their presets and sounds go with them, ON DELETE CASCADE)
 
 Failed jobs are kept, so the reason stays visible.
 """
@@ -28,7 +30,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.integrations import storage
-from app.models import AnalysisJob, Video, Workspace
+from app.models import AnalysisJob, AudioClip, Video, Workspace
 
 logger = logging.getLogger("cleanup")
 
@@ -85,6 +87,30 @@ def _delete_stale_pending_videos(db: Session, now: datetime, dry_run: bool) -> i
     return deleted
 
 
+def _delete_stale_pending_sounds(db: Session, now: datetime, dry_run: bool) -> int:
+    cutoff = now - timedelta(hours=settings.CLEANUP_PENDING_HOURS)
+    sounds = (
+        db.query(AudioClip)
+        .filter(AudioClip.status == "pending", AudioClip.created_at < cutoff)
+        .with_for_update(skip_locked=True)
+        .all()
+    )
+    if dry_run or not sounds:
+        return len(sounds)
+
+    deleted = 0
+    for sound in sounds:
+        # The PUT may have succeeded even though confirm never ran, so remove the object too.
+        try:
+            storage.delete_object(sound.s3_key)
+        except storage.StorageError:
+            logger.exception("Could not delete S3 object for sound %s; keeping its row.", sound.id)
+            continue
+        db.delete(sound)
+        deleted += 1
+    return deleted
+
+
 def _delete_empty_hidden_workspaces(db: Session, now: datetime, dry_run: bool) -> int:
     cutoff = now - timedelta(hours=settings.CLEANUP_HIDDEN_WORKSPACE_HOURS)
     has_video = exists().where(Video.workspace_id == Workspace.id)
@@ -112,6 +138,7 @@ def run_cleanup(dry_run: bool = False) -> dict[str, int]:
                 db, "queued", settings.CLEANUP_QUEUED_HOURS, "stuck_queued", now, dry_run
             ),
             "pending_videos_deleted": _delete_stale_pending_videos(db, now, dry_run),
+            "pending_sounds_deleted": _delete_stale_pending_sounds(db, now, dry_run),
         }
         # Flush video deletions so workspaces they emptied count as empty below.
         db.flush()

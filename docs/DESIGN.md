@@ -54,17 +54,17 @@ Mạng khi deploy: `Internet → ALB (public subnet) → ECS (private subnet) �
 
 ## 4. Trạng thái hiện tại
 
-Đã chạy end-to-end ở local:
+Đã chạy end-to-end (backend local qua tunnel, pipeline trên AWS):
 
-- Frontend: Register, Confirm, Login, Dashboard, Workspace, dark/light/system theme, protected route (`AppLayout` kiểm tra session).
-- Backend: verify JWT Cognito, tự tạo `users` khi login lần đầu, CRUD workspace có quota, `upload-url` và `confirm` cho video.
-- Database: 5 bảng, migration `0001`.
-- Upload UI: chọn file (MP4/MOV), kiểm tra loại và dung lượng, progress bar (XHR), gọi `confirm`. Đã chạy thật trên S3.
-- `confirm` kiểm tra file trên S3 (`HEAD`), tạo `analysis_job` ở `queued` và gửi tin vào SQS. Đã kiểm tra tin xuất hiện trong queue.
-- Code CDK cho Phase 2c đã viết và có test (chưa deploy): xem mục 11b.
-- Local: Docker Compose chạy `db` và `api`.
+- Frontend: Register, Confirm, Login, Dashboard, Workspace (danh sách video, player, poll 3 giây, danh sách đoạn bị cờ, vạch trên thanh thời gian), preset, theme, protected route.
+- Backend: verify JWT Cognito, workspace có quota, preset, upload MP4 qua presigned PUT, `confirm` (kiểm tra S3, snapshot từ cấm, gửi SQS), endpoint nội bộ cho Lambda.
+- Pipeline: SQS → Pipe → Step Functions → Transcribe `en-US` → Lambda detect → `flagged_segments`. Đã test với clip thật: 6 đoạn bị cờ đúng thời điểm.
+- Database: migration `0001` đến `0005`.
+- Local: Docker Compose chạy `db`, `api`, `cleanup`.
 
-Chưa làm: gọi Transcribe trong state machine, Lambda detect, ghi `flagged_segments`, hiển thị segment, bản Edited, deploy backend lên AWS.
+Phase 4a (backend của trình chỉnh sửa âm thanh): bảng, API và template mặc định đã xong và test bằng TestClient, xem mục 11c.
+
+Chưa làm: giao diện chỉnh sửa (4b), upload và ghi âm sound (4c), xuất bản Edited (4d), deploy backend lên AWS.
 
 ## 5. Frontend
 
@@ -97,10 +97,12 @@ app/
   integrations/    storage.py (S3), queue.py (SQS); bọc boto3, ném lỗi riêng
   core/            config.py, auth.py (verify JWT), words.py (chuẩn hóa danh sách từ)
   db/              base.py, session.py
-  models/          user, workspace, video, analysis_job, flagged_segment, censor_preset
+  models/          user, workspace, video, analysis_job, flagged_segment, censor_preset,
+                   audio_clip, edit_template (+ item), render
   schemas/         Pydantic request/response
   jobs/cleanup.py  dọn dẹp hằng ngày
-alembic/versions/  0001, 0002 (preset, censor_words, failure_reason), 0003 (language_code)
+alembic/versions/  0001, 0002 (preset, censor_words, failure_reason), 0003 (language_code),
+                   0004 (matched_text), 0005 (sound, template, render)
 ```
 
 Quy tắc phân tầng:
@@ -134,6 +136,13 @@ Endpoint hiện có (tiền tố `/api/v1`):
 | GET | `/videos/{id}/segments` | Đoạn bị cờ của lần phân tích hoàn tất gần nhất, theo thứ tự thời gian |
 | POST | `/internal/jobs/{id}/status` | Chỉ cho Lambda. Header `X-Internal-Token` thay cho JWT. Nhận `running` hoặc `failed` |
 | POST | `/internal/jobs/{id}/results` | Chỉ cho Lambda. Lưu segment và hoàn tất job trong cùng một transaction |
+| GET | `/videos/{id}/edit-template` | Template đã lưu, hoặc template mặc định (`persisted: false`) gồm một beep mỗi đoạn bị cờ |
+| PUT | `/videos/{id}/edit-template` | Thay toàn bộ item. Cần `base_revision`, lệch thì 409. Item chồng nhau thì 422 |
+| GET | `/workspaces/{id}/sounds` | Sound `ready` của workspace, kèm `usage_count` |
+| POST | `/workspaces/{id}/sounds/upload-url` | Tạo sound `pending` và presigned PUT. Upload: mp3. Ghi âm: webm, m4a, ogg. Tối đa 10 MB |
+| PATCH | `/sounds/{id}/confirm` | Kiểm tra object trên S3, lưu độ dài (tối đa 30 giây), `pending → ready` |
+| GET | `/sounds/{id}/playback-url` | Presigned GET 15 phút để nghe thử |
+| DELETE | `/sounds/{id}` | Xóa sound và file. 409 nếu đang được dùng |
 
 Quy tắc của endpoint nội bộ:
 - `status`: chỉ cho phép `queued → running`, hoặc `failed` từ `queued`/`running`. Không nhận `completed`: job chỉ hoàn tất qua `results`, để segment và trạng thái luôn đi cùng nhau.
@@ -311,9 +320,44 @@ Ghi chú:
 | Job `running` | quá 1 giờ | `failed`, `failure_reason = stuck_running`, video sang `failed` |
 | Job `queued` | quá 1 giờ | `failed`, `failure_reason = stuck_queued`, video sang `failed` |
 | Video `pending` | quá 24 giờ | Xóa object S3 rồi xóa dòng. Nếu xóa S3 lỗi thì giữ dòng |
-| Workspace `hidden` không có video | quá 24 giờ | Xóa (preset bị xóa theo) |
+| Sound `pending` (upload bỏ dở) | quá 24 giờ | Xóa object S3 rồi xóa dòng. Nếu xóa S3 lỗi thì giữ dòng. Sound `pending` không bao giờ được dùng trong template, vì lưu template đòi sound `ready` |
+| Workspace `hidden` không có video | quá 24 giờ | Xóa (preset và sound bị xóa theo) |
 
-Job `failed` được giữ lại để xem lý do. Job lỗi trong pipeline có `failure_reason = pipeline_error`. Các ngưỡng là biến môi trường `CLEANUP_*` trong `app/core/config.py`. Chạy tay: `python -m app.jobs.cleanup --once --dry-run`. Xóa object S3 cần quyền `s3:DeleteObject` trên `videos/*`.
+Job `failed` được giữ lại để xem lý do. Job lỗi trong pipeline có `failure_reason = pipeline_error`. Các ngưỡng là biến môi trường `CLEANUP_*` trong `app/core/config.py`. Chạy tay: `python -m app.jobs.cleanup --once --dry-run`. Xóa object S3 cần quyền `s3:DeleteObject` trên `videos/*` và `sounds/*`.
+
+## 11c. Chỉnh sửa âm thanh (Phase 4)
+
+Ba khái niệm:
+- **Sound**: file âm thanh trong thư viện của workspace (`audio_clips`, S3 `sounds/{workspace_id}/{sound_id}.{ext}`).
+- **Template**: cách thay âm thanh của một video (`edit_templates`, một dòng mỗi video, và `edit_template_items`).
+- **Render**: một lần xuất bản Edited (`renders`, S3 `renders/`). Bảng đã có, chưa dùng tới (4d).
+
+Quy tắc của template:
+- Mỗi item là một khoảng `[start_time, end_time]` trên video gốc. Trong khoảng đó **tiếng gốc luôn tắt hẳn**, và được thay bằng `beep` (tạo bằng code, sóng sin, mặc định 1000 Hz, dài đúng bằng khoảng), `clip` (một sound trong thư viện, phát từ `clip_offset`, chỉnh `volume` 0 đến 2) hoặc `mute`.
+- **Các item không được chồng lên nhau** (chạm nhau thì được). Lưu với item chồng nhau trả 422.
+- Sound **ngắn hơn** khoảng thì phần còn lại im lặng. Sound **dài hơn** thì bị cắt ở `end_time`.
+- **Template mặc định**: video chưa lưu template lần nào trả về `persisted: false`, gồm một `beep` cho mỗi đoạn bị cờ của lần phân tích gần nhất, các đoạn chồng nhau được gộp. Tạo lúc đọc, nên dùng được cho cả video đã phân tích trước khi có tính năng này.
+- **Lưu**: `PUT` gửi lại toàn bộ danh sách kèm `base_revision` (0 nếu chưa lưu lần nào). Khác revision hiện tại thì trả 409, tức một tab khác đã lưu trước. Mỗi lần lưu tăng `revision`. Sau này render ghi lại `template_revision` để biết bản Edited đã cũ chưa.
+- Sound phải thuộc cùng workspace và đang `ready`. Video `pending` không chỉnh sửa được (409).
+
+Quy tắc của sound:
+- **Upload chỉ nhận mp3** (`audio/mpeg`). **Ghi âm** nhận `audio/webm`, `audio/mp4`, `audio/ogg`, vì trình duyệt không ghi âm ra mp3 (theo hiểu biết, chưa kiểm tra docs `MediaRecorder`).
+- Tối đa **30 giây** và **10 MB**. Độ dài do trình duyệt đo và gửi lúc `confirm`. Bước render sẽ kiểm tra lại.
+- **Xóa sound đang được dùng bị chặn (409)**, thông báo có bao nhiêu đoạn trong bao nhiêu video đang dùng nó. Lý do: xóa sẽ để lại khoảng không có âm thanh thay, có thể làm lộ từ bị che. Bản Edited đã render không bị ảnh hưởng.
+- Ràng buộc trong DB khớp với quy tắc: `edit_template_items.audio_clip_id` không có `ON DELETE` (DB cũng chặn), `sound_type = 'clip'` khi và chỉ khi có `audio_clip_id`.
+
+Luồng upload sound giống video: `POST /workspaces/{id}/sounds/upload-url` → browser PUT lên S3 → `PATCH /sounds/{id}/confirm` (kiểm tra object, lưu độ dài, `pending → ready`).
+
+Giao diện (4b), trong panel video khi phân tích đã xong (`ready` hoặc `flagged`):
+- Code: `components/workspace/editor/` (`video-editor.tsx`, `edit-timeline.tsx`, `item-inspector.tsx`), `hooks/use-edit-preview.ts`, `lib/edits.ts` (hàm thuần, giữ luật không chồng nhau), `lib/api/edits.ts`, `lib/api/sounds.ts`.
+- Timeline hai dải trên cùng trục thời gian: **Original** tô vàng các đoạn bị cờ, bấm để tua. **Replace** là các item: kéo để dời, kéo mép để đổi độ dài, kéo trên chỗ trống để thêm beep. Kéo không bao giờ vượt qua item bên cạnh. Có zoom và vạch đỏ vị trí đang phát.
+- Inspector: đổi loại (Beep / Sound / Mute), gõ start và end, cao độ beep, chọn sound, "bắt đầu sound từ", âm lượng, xóa. Báo khi sound dài hơn (bị cắt) hoặc ngắn hơn (phần còn lại im lặng).
+- Nút "Beep here" (thêm 0,5 giây tại vị trí đang phát), "Reset to detected" (tạo lại một beep mỗi đoạn bị cờ), Save. Lưu lỗi 409 thì hiện nút "Reload latest". Có cảnh báo khi rời trang mà chưa lưu.
+- Phím tắt: Space phát hoặc dừng, Delete xóa item đang chọn, ←/→ dịch 0,05 giây, Escape bỏ chọn.
+- **Xem trước** (công tắc "Preview edits / Original"): trong mỗi item, thẻ `<video>` bị tắt tiếng (`muted`), beep phát bằng oscillator Web Audio, sound phát bằng một thẻ `<audio>` riêng. Không đọc dữ liệu âm thanh của video, nên **không cần CORS** trên bucket. Độ chính xác theo khung hình (khoảng 16 ms). Âm lượng trên 100% chỉ phát ở 100% trong bản xem trước. Bản Edited xuất ra ở 4d mới chính xác tuyệt đối.
+- Chưa có: dạng sóng của âm thanh gốc (cần giải mã toàn bộ âm thanh, để sau), hoàn tác (undo).
+
+Thuật toán render (4d, chưa làm): sao chép nguyên track hình. Track tiếng: tắt tiếng gốc trong mọi khoảng của item, tạo beep hoặc cắt sound cho từng item và dời tới `start_time`, trộn lại, mã hóa AAC, ghi MP4 có `+faststart`. Mỗi đầu khoảng có ramp khoảng 10 ms để tránh tiếng "tách".
 
 ## 11b. Hạ tầng AWS (CDK) và tunnel khi dev
 
@@ -343,21 +387,25 @@ Lưu ý bảo mật (chỉ chấp nhận cho dev):
 
 | Phase | Nội dung | Trạng thái |
 |---|---|---|
-| 0 | Auth, workspace, upload cơ bản | Xong, chờ kiểm thử upload trên S3 |
+| 0 | Auth, workspace, upload cơ bản | Xong |
 | 1 + 3 | Liệt kê video, presigned GET, player, polling 3 giây, preset, snapshot từ cấm, cron dọn dẹp | Xong. Migration 0002, 0003 đã chạy, endpoint đã test bằng TestClient. Giao diện chưa test trên trình duyệt |
 | — | Tách service layer và integration layer ở backend | Xong, hành vi endpoint không đổi |
 | 2a | SQS, DLQ (tạo tay trên console, sẽ do CDK quản lý ở 2c), alarm DLQ chưa có | Xong phần queue |
 | 2b | `confirm` gửi SQS, kiểm tra tin trong SQS Console | Xong |
 | 2c | CDK: queue + DLQ + alarm + Pipe + state machine (chỉ đổi trạng thái job) + Lambda gọi backend qua tunnel | Xong. Đã deploy (stack `BeepTheClipInfra`) và test end-to-end: upload → job `completed`, video `ready` trong khoảng 13 giây |
-| 2d | Transcribe (en-US) trong state machine, Lambda detect, ghi `flagged_segments`, hiện segment trên UI | Đã deploy (stack `UPDATE_COMPLETE`). Migration 0004 đã chạy, endpoint `results` và `segments` đã test. Chưa test end-to-end với video thật |
-| 3 | Frontend poll trạng thái, timeline marker theo segment | Chưa |
-| 4 | Bản Edited (beep/cắt), cleanup workspace `hidden`, deploy, tier | Chưa |
+| 2d | Transcribe (en-US) trong state machine, Lambda detect, ghi `flagged_segments`, hiện segment trên UI | Xong. Đã deploy và test end-to-end với clip tiếng Anh thật |
+| 3 | Frontend poll trạng thái, timeline marker theo segment | Xong |
+| 4a | Bảng `audio_clips`, `edit_templates`, `edit_template_items`, `renders`. API sound và template, template mặc định từ segment, cron dọn sound `pending` | Xong. Migration 0005 đã chạy, endpoint đã test bằng TestClient (S3 giả lập) |
+| 4b | Giao diện chỉnh sửa: timeline hai dải, kéo và đổi độ dài đoạn, inspector, lưu, xem trước trong trình duyệt | Code xong, build và lint sạch, hàm xử lý đoạn đã kiểm tra bằng script. Chưa test trên trình duyệt. Không cần đổi CORS |
+| 4c | Thư viện sound: upload mp3, ghi âm có dải âm lượng | Chưa. Cần quyền IAM trên `sounds/*` |
+| 4d | Xuất bản Edited: Lambda container chạy ffmpeg, tải về | Chưa. Cần deploy |
+| 5 | Deploy backend lên AWS, tier | Chưa |
 
 Mỗi bước kiểm tra được độc lập trước khi sang bước sau.
 
 ### Quyết định còn mở
 
-1. **Lambda gửi segment về backend**: qua endpoint nội bộ (giống endpoint trạng thái) hay ghi JSON vào S3 rồi để backend đọc. Nghiêng về endpoint nội bộ, đã có sẵn cơ chế token.
+1. **Ngưỡng confidence**: có làm nổi bật hoặc bỏ qua các đoạn có confidence thấp (ví dụ dưới 85%) không.
 2. **Tiếng Việt**: Transcribe `vi-VN` (user chọn ngôn ngữ, chạy thêm job cho video trộn) hay model khác (Whisper, PhoWhisper). Đề xuất thử nghiệm trên 3 đến 5 clip thật trước khi chọn.
 3. **Giới hạn độ dài video theo tier**, để chặn chi phí Transcribe.
 
@@ -372,12 +420,17 @@ Các lỗi hoặc điểm yếu đã biết trong code hiện tại:
 5. Sidebar dùng `MOCK_USER` cố định. Cần lấy từ Cognito (`fetchUserAttributes`) hoặc từ backend.
 6. Backend dùng `jwt.decode(..., audience=COGNITO_CLIENT_ID)` trên access token. Access token của Cognito dùng claim `client_id`, không có `aud`. Cần kiểm tra lại, và nên tự kiểm tra `token_use == "access"` và `client_id`.
 7. Video mới dùng tên file đã chuẩn hóa trong khóa S3 (chỉ chữ, số, `.`, `_`, `-`). Video upload trước thay đổi này vẫn giữ khóa cũ, có thể chứa dấu cách. Chưa kiểm chứng Transcribe có nhận khóa có dấu cách không.
-12. Từ bị Transcribe tự che được giả định hiện ra dưới dạng `***`. Chưa kiểm chứng trên transcript thật.
-13. Transcript trong `transcripts/` không bao giờ bị xóa. Cron dọn dẹp chưa xử lý, và bucket chưa có lifecycle rule.
 8. Link "Settings" ở sidebar chưa có route. Mọi đường dẫn không khớp chuyển về `/dashboard`.
 9. Mật khẩu người dùng DB local (`beep/beep`) chỉ dùng cho dev. Không dùng cho môi trường thật.
-10. Chưa có test tự động ở backend và frontend (chỉ có unit test cho detection và test CDK).
+10. Chưa có test tự động ở backend và frontend (chỉ có unit test cho detection và test CDK). Các test endpoint là script chạy tay với TestClient.
 11. Lỗi ký presigned PUT ở `upload-url` giờ trả 502 (trước là 500, và không còn để lộ nội dung lỗi của AWS trong `detail`).
+12. Từ bị Transcribe tự che được giả định hiện ra dưới dạng `***`. Chưa kiểm chứng trên transcript thật.
+13. Transcript trong `transcripts/` không bao giờ bị xóa. Cron dọn dẹp chưa xử lý, và bucket chưa có lifecycle rule.
+14. Policy IAM của user `beep-the-clip-backend` chưa có quyền trên `sounds/*` (`PutObject`, `GetObject`, `DeleteObject`). Upload, nghe thử và xóa sound sẽ lỗi trên S3 thật cho tới khi thêm (làm ở 4c).
+15. `videos.duration_seconds` chưa bao giờ được ghi, nên lưu template chưa kiểm tra được item có vượt quá cuối video không. Bước render phải tự giới hạn theo độ dài thật.
+16. Độ dài sound do trình duyệt báo, backend không đo lại. Chưa kiểm tra lại cho tới khi có bước render.
+17. Chọn video khác trong danh sách sẽ bỏ các thay đổi chưa lưu mà không hỏi. Cảnh báo chỉ có khi rời hoặc tải lại trang.
+18. Frontend chưa có test runner. Các hàm trong `lib/edits.ts` mới được kiểm tra bằng một script chạy tay.
 
 ## 14. Chi phí (ước lượng, cần kiểm tra lại trên trang giá AWS)
 
