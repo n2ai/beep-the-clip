@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { EditTimeline, type ItemsUpdate } from "@/components/workspace/editor/edit-timeline"
 import { ItemInspector } from "@/components/workspace/editor/item-inspector"
+import { SoundLibrary } from "@/components/workspace/editor/sound-library"
 import { useEditPreview } from "@/hooks/use-edit-preview"
 import { ApiError } from "@/lib/api-client"
 import { editsApi } from "@/lib/api/edits"
@@ -32,6 +33,9 @@ const LEGEND = [
   { label: "Mute", className: "bg-zinc-500" },
   { label: "Flagged", className: "bg-amber-500/25 ring-1 ring-amber-500/40" },
 ]
+
+// Presigned sound URLs last 15 minutes; refresh them well before that.
+const SOUND_URL_REFRESH_MS = 10 * 60 * 1000
 
 interface SaveError {
   message: string
@@ -78,6 +82,7 @@ export function VideoEditor({
   )
   const [sounds, setSounds] = useState<Sound[]>([])
   const [soundUrls, setSoundUrls] = useState<Record<string, string>>({})
+  const [soundsToken, setSoundsToken] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -103,7 +108,13 @@ export function VideoEditor({
     }
   }, [video.id, reloadToken])
 
-  // The library is uploaded in Phase 4c; here it is only read, to pick and preview sounds.
+  // Reload the library (and fresh preview URLs) after it changes, and before the
+  // 15-minute presigned URLs used by the preview expire.
+  useEffect(() => {
+    const timer = window.setInterval(() => setSoundsToken((token) => token + 1), SOUND_URL_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     soundsApi
@@ -127,7 +138,7 @@ export function VideoEditor({
     return () => {
       cancelled = true
     }
-  }, [video.workspace_id])
+  }, [video.workspace_id, soundsToken])
 
   useEditPreview(videoElement, items, preview, soundUrls)
 
@@ -230,6 +241,12 @@ export function VideoEditor({
   }
 
   const selected = items.find((item) => item.key === selectedKey) ?? null
+  const localUsage: Record<string, number> = {}
+  for (const item of items) {
+    if (item.sound_type === "clip" && item.audio_clip_id) {
+      localUsage[item.audio_clip_id] = (localUsage[item.audio_clip_id] ?? 0) + 1
+    }
+  }
 
   if (loading) {
     return (
@@ -366,6 +383,20 @@ export function VideoEditor({
             : "Select an edit to change it. Drag to move, drag the edges to resize, drag on empty space to add one. Space plays, Delete removes, ←/→ nudge."}
         </p>
       )}
+
+      <SoundLibrary
+        workspaceId={video.workspace_id}
+        sounds={sounds}
+        localUsage={localUsage}
+        canUse={selected !== null && !saving}
+        onUse={(soundId) => {
+          if (!selected) return
+          updateItems((previous) =>
+            updateItem(previous, selected.key, { sound_type: "clip", audio_clip_id: soundId, clip_offset: 0 }),
+          )
+        }}
+        onChanged={() => setSoundsToken((token) => token + 1)}
+      />
     </div>
   )
 }

@@ -100,8 +100,9 @@ export function VideoPanel({ video }: { video: Video }) {
         <VideoStatusBadge status={video.status} />
       </div>
 
-      <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
-        <div className="mx-auto flex aspect-video w-full max-w-4xl items-center justify-center overflow-hidden rounded-lg bg-black">
+      {/* Fixed top part: the player never scrolls, so scrolled content cannot show above or behind it. */}
+      <div className="flex shrink-0 flex-col gap-2 border-b border-border px-4 pt-4 pb-3">
+        <div className="mx-auto flex aspect-video max-h-[40vh] w-full max-w-4xl items-center justify-center overflow-hidden rounded-lg bg-black">
           {!canPlay ? (
             <p className="text-sm text-white/60">{ANALYSIS_TEXT.pending}</p>
           ) : error ? (
@@ -125,6 +126,10 @@ export function VideoPanel({ video }: { video: Video }) {
         <p className="mx-auto w-full max-w-4xl text-xs text-muted-foreground">
           {formatSize(video.file_size_bytes)} · Uploaded {formatDateTime(video.created_at)}
         </p>
+      </div>
+
+      {/* Scrolling bottom part: edits and analysis. */}
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
 
         {hasResults && duration && segments && (
           <section className="mx-auto w-full max-w-4xl rounded-lg border border-border p-4" aria-label="Audio edits">
